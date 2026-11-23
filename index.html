@@ -53,6 +53,7 @@
   .printer-slot { width: 36px; height: 36px; border-radius: 8px; border: 0.5px solid var(--card-border); background: var(--soft-bg); display: flex; align-items: center; justify-content: center; font-size: 15px; transition: background .3s, border-color .3s; }
   .printer-slot.free { background: var(--green-bg); border-color: var(--green-border); color: var(--green-fg); }
   .printer-slot.used { background: var(--rose-bg); border-color: var(--rose-border); color: var(--rose-fg); }
+  .printer-slot.reserved { background: var(--amber-bg2); border-color: var(--amber); color: var(--amber-fg2); }
 
   .gauge-bar { height: 8px; border-radius: 4px; background: var(--soft-bg); overflow: hidden; margin-top: 10px; }
   .gauge-fill { height: 100%; background: var(--rose-border); transition: width .3s; }
@@ -224,12 +225,20 @@ let available = N, sysQueue = [], usrQueue = [];
 let procCounter = { sys: 0, usr: 0 };
 let stats = { total: 0, immediate: 0, unblocked: 0, peak: 0 };
 let usrStarveStreak = 0;
+let usrBypassed = 0;   // newer user requests served while older ones were waiting
 let busy = false;
 let autoOn = false, autoTimer = null;
 let runToken = 0;
 let particles = [], pulses = [], canvasRAF = null;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Printers already reserved by the blocked system process at the head of the queue.
+// They are not free, but they are not held by a running process either:
+// nobody can release them, they are waiting to be completed.
+const reserved = () => sysQueue.reduce((sum, e) => sum + e.held, 0);
+// Printers held by running processes: the only ones a Release can give back.
+const releasable = () => N - available - reserved();
 const stepDelay = () => parseInt(document.getElementById('speed').value);
 
 function cssVar(name) {
@@ -294,17 +303,22 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function drawPrinterIcon(ctx, x, y, size, free) {
+function drawPrinterIcon(ctx, x, y, size, state) {
+  const colors = {
+    free: ['--green-bg', '--green-border', '--green-fg'],
+    reserved: ['--amber-bg2', '--amber', '--amber-fg2'],
+    used: ['--rose-bg', '--rose-border', '--rose-fg'],
+  }[state];
   roundRectPath(ctx, x - size / 2, y - size / 2, size, size, 4);
-  ctx.fillStyle = free ? cssVar('--green-bg') : cssVar('--rose-bg');
+  ctx.fillStyle = cssVar(colors[0]);
   ctx.fill();
-  ctx.strokeStyle = free ? cssVar('--green-border') : cssVar('--rose-border');
+  ctx.strokeStyle = cssVar(colors[1]);
   ctx.lineWidth = 1;
   ctx.stroke();
   ctx.font = (size * 0.55) + 'px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = free ? cssVar('--green-fg') : cssVar('--rose-fg');
+  ctx.fillStyle = cssVar(colors[2]);
   ctx.fillText('🖨', x, y + 1);
 }
 
@@ -355,9 +369,11 @@ function drawCanvas() {
   ctx.font = '9px system-ui, sans-serif';
   ctx.fillStyle = cssVar('--muted');
   ctx.fillText('Pool (' + (N - available) + '/' + N + ' in use)', poolX0 + poolW / 2, 12);
+  const res = reserved();
   for (let i = 0; i < N; i++) {
     const col = i % cols, row = Math.floor(i / cols);
-    drawPrinterIcon(ctx, startX + col * cell, startY + row * cell, cell - 6, i < available);
+    const state = i < available ? 'free' : i < available + res ? 'reserved' : 'used';
+    drawPrinterIcon(ctx, startX + col * cell, startY + row * cell, cell - 6, state);
   }
 
   const now = performance.now();
@@ -399,10 +415,12 @@ function render() {
 
   const pc = document.getElementById('printers');
   pc.innerHTML = '';
+  const res = reserved();
   for (let i = 0; i < N; i++) {
     const s = document.createElement('div');
-    s.className = 'printer-slot ' + (i < available ? 'free' : 'used');
-    const label = i < available ? 'Free' : 'In use';
+    const state = i < available ? 'free' : i < available + res ? 'reserved' : 'used';
+    s.className = 'printer-slot ' + state;
+    const label = { free: 'Free', reserved: 'Reserved for a blocked system process', used: 'In use' }[state];
     s.title = label;
     s.setAttribute('aria-label', 'Printer ' + (i + 1) + ': ' + label);
     s.textContent = '🖨';
@@ -412,21 +430,24 @@ function render() {
   const occupied = N - available;
   stats.peak = Math.max(stats.peak, occupied);
   document.getElementById('gauge-fill').style.width = (N ? (occupied / N * 100) : 0) + '%';
-  document.getElementById('gauge-caption').textContent = occupied + ' / ' + N + ' in use';
+  document.getElementById('gauge-caption').textContent = occupied + ' / ' + N + ' in use' + (res ? ' (' + res + ' reserved)' : '');
 
   const qs = document.getElementById('qsys');
   qs.innerHTML = sysQueue.length === 0
     ? '<div class="queue-empty">&mdash; empty &mdash;</div>'
-    : sysQueue.map(e => `<div class="queue-item sys"><span class="qname">${e.name}</span><span class="qval">waiting for ${e.k} printer(s)</span></div>`).join('');
+    : sysQueue.map(e => `<div class="queue-item sys"><span class="qname">${e.name}</span><span class="qval">${e.held ? 'holds ' + e.held + ', ' : ''}waiting for ${e.k} more</span></div>`).join('');
   const qu = document.getElementById('qusr');
   qu.innerHTML = usrQueue.length === 0
     ? '<div class="queue-empty">&mdash; empty &mdash;</div>'
     : usrQueue.map(e => `<div class="queue-item usr"><span class="qname">${e.name}</span><span class="qval">waiting for ${e.k} printer(s)</span></div>`).join('');
 
   const banner = document.getElementById('starve-banner');
-  if (usrStarveStreak >= 2 && usrQueue.length > 0) {
+  if ((usrStarveStreak >= 2 || usrBypassed > 0) && usrQueue.length > 0) {
     banner.style.display = 'block';
-    banner.textContent = `⚠️ User queue not served for ${usrStarveStreak} consecutive release(s): risk of starvation.`;
+    const parts = [];
+    if (usrStarveStreak >= 2) parts.push(`not served for ${usrStarveStreak} consecutive release(s)`);
+    if (usrBypassed > 0) parts.push(`overtaken by ${usrBypassed} newer request(s)`);
+    banner.textContent = `⚠️ User queue ${parts.join(' and ')}: risk of starvation.`;
   } else {
     banner.style.display = 'none';
   }
@@ -473,7 +494,7 @@ function doRequest() {
   if (available < k) {
     if (type === 'sys') {
       const need = k - available;
-      sysQueue.push({ name, k: need });
+      sysQueue.push({ name, k: need, held: available });
       log('  Available(' + available + ') < K(' + k + ') -> SysQueue <- remaining need=' + need + ', Available -> 0', 'step1');
       available = 0;
       spawnParticle(arrivalPos(), sysQueuePos(sysQueue.length - 1), cssVar('--purple'));
@@ -483,6 +504,11 @@ function doRequest() {
       spawnParticle(arrivalPos(), usrQueuePos(usrQueue.length - 1), cssVar('--green'));
     }
   } else {
+    if (type === 'usr' && usrQueue.length > 0) {
+      // allowed by the rules (Available >= K), but older user requests are still waiting
+      usrBypassed++;
+      log('  Note: served before ' + usrQueue.length + ' older user request(s) still waiting', 'err');
+    }
     available -= k;
     stats.immediate++;
     log('  Enough available -> Available = ' + available, 'step0');
@@ -495,9 +521,13 @@ async function doRelease() {
   if (busy) { log('Operation in progress, please wait…', 'err'); return; }
   const m = parseInt(document.getElementById('rel-m').value);
   if (!m || m < 1) { log('Invalid m value', 'err'); return; }
-  const occupied = N - available;
-  if (m > occupied) {
-    log(`Cannot release ${m} printer(s): only ${occupied} currently in use.`, 'err');
+  // Only printers held by running processes can come back. Printers reserved by a
+  // blocked process are "in use" too, but releasing them would hand them out twice.
+  const canRelease = releasable();
+  if (m > canRelease) {
+    const res = reserved();
+    log(`Cannot release ${m} printer(s): running processes hold only ${canRelease}` +
+        (res ? ` (${res} more are reserved for ${sysQueue[0].name}, which is still blocked).` : '.'), 'err');
     return;
   }
 
@@ -518,7 +548,7 @@ async function doRelease() {
   let it = 0;
   while (sysQueue.length > 0 && available >= sysQueue[0].k) {
     const p = sysQueue[0];
-    log('  [Step 1] Unblock ' + p.name + ' (needs ' + p.k + ') -> Available = ' + available + ' - ' + p.k + ' = ' + (available - p.k), 'step1');
+    log('  [Step 1] Unblock ' + p.name + ' (needs ' + p.k + (p.held ? ', already holds ' + p.held : '') + ') -> Available = ' + available + ' - ' + p.k + ' = ' + (available - p.k), 'step1');
     spawnParticle(sysQueuePos(0), poolCentroid(), cssVar('--purple'));
     available -= p.k;
     sysQueue.shift();
@@ -533,7 +563,7 @@ async function doRelease() {
     const head = sysQueue[0];
     log('  [Step 2] Not enough for ' + head.name + ' (needs ' + head.k + ') -> reserve ' + available + ', Head <- ' + (head.k - available) + ', Available -> 0', 'step2');
     spawnPulse(sysQueuePos(0), cssVar('--amber'));
-    sysQueue[0] = { name: head.name, k: head.k - available };
+    sysQueue[0] = { name: head.name, k: head.k - available, held: head.held + available };
     available = 0;
     render();
     if (delay) await sleep(delay);
@@ -561,6 +591,7 @@ async function doRelease() {
   }
 
   usrStarveStreak = (usrQueue.length > 0 && !userServed) ? usrStarveStreak + 1 : 0;
+  if (userServed || usrQueue.length === 0) usrBypassed = 0;
 
   busy = false;
   setControlsDisabled(false);
@@ -593,10 +624,10 @@ async function runScenario() {
 
 async function autoTick() {
   if (busy) return;
-  const occupied = N - available;
-  const wantRelease = occupied > 0 && Math.random() < 0.4;
+  const canRelease = releasable();
+  const wantRelease = canRelease > 0 && Math.random() < 0.4;
   if (wantRelease) {
-    setM(1 + Math.floor(Math.random() * occupied));
+    setM(1 + Math.floor(Math.random() * canRelease));
     await doRelease();
   } else {
     setType(Math.random() < 0.3 ? 'sys' : 'usr');
@@ -649,7 +680,7 @@ function toggleTheme() {
 function setTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   document.getElementById('btn-theme').textContent = theme === 'dark' ? '☀️' : '🌙';
-  localStorage.setItem('printer-monitor-theme', theme);
+  try { localStorage.setItem('printer-monitor-theme', theme); } catch (e) {}
   drawCanvas();
 }
 
@@ -662,6 +693,7 @@ function resetAll() {
   procCounter = { sys: 0, usr: 0 };
   stats = { total: 0, immediate: 0, unblocked: 0, peak: 0 };
   usrStarveStreak = 0;
+  usrBypassed = 0;
   document.getElementById('log').innerHTML = '';
   log(`— Ready. N = ${N} printers available. —`);
   render();
@@ -670,7 +702,9 @@ function resetAll() {
 (function init() {
   window.addEventListener('resize', resizeCanvas);
   resizeCanvas();
-  const savedTheme = localStorage.getItem('printer-monitor-theme')
+  let stored = null;
+  try { stored = localStorage.getItem('printer-monitor-theme'); } catch (e) {}
+  const savedTheme = stored
     || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
   setTheme(savedTheme);
   resetAll();
