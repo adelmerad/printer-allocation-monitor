@@ -13,7 +13,8 @@ An interactive simulator of a synchronization monitor that allocates shared prin
 - **Step-by-step animation:** each step of `Release` runs with a visible delay, at instant, fast, normal or slow speed
 - **Animated Canvas view:** colored tokens move between the queues and the printer pool, drawn with the native Canvas 2D API
 - **Configurable pool:** 1 to 20 printers, without reloading the page
-- **Starvation detector:** a warning appears when the user queue goes unserved across consecutive releases, a classic scheduling problem
+- **Three printer states:** free (green), in use by a running process (red), and reserved for the blocked system process at the head of the queue (amber)
+- **Starvation detector:** a warning appears when the user queue goes unserved across consecutive releases, or when a newer user request is served before older ones that are still waiting
 - **Usage gauge and statistics:** total requests, immediate allocations, unblocked processes and peak usage
 - **Demo scenario** in one click, and an **auto simulation** that generates random requests and releases
 - **Log export** to a `.txt` file
@@ -28,7 +29,8 @@ It's a single HTML file with no dependencies: open `index.html` in a browser.
 |------|---------|-------------|
 | N | 5 (1 to 20) | Total number of printers |
 | Available | 0 to N | Printers currently free |
-| System queue | FIFO | Blocked system processes and their remaining need |
+| System queue | FIFO | Blocked system processes, their remaining need and the printers they already hold |
+| Reserved | 0 to N | Printers already given to the blocked process at the head of the system queue |
 | User queue | FIFO | Blocked user processes |
 
 ## 🔁 Procedures
@@ -48,7 +50,9 @@ It's a single HTML file with no dependencies: open `index.html` in a browser.
 | 2 | system queue not empty **and** `Available < Head` | reserve: `Head -= Available`, `Available = 0` |
 | 3 | system queue empty **and** `Available >= Head` of the user queue | unblock user processes, repeat |
 
-**Safety guard:** `Release(m)` is refused if `m` exceeds the number of printers actually in use (`N - Available`), which guarantees the invariant `0 ≤ Available ≤ N`.
+**Safety guard:** only running processes can give printers back. `Release(m)` is refused if `m` exceeds the printers they hold, `N - Available - Reserved`. Printers reserved by a blocked process are in use too, but releasing them would hand the same printers out twice: before this check, `Release(5)` could follow a partial reservation and the monitor ended up with 7 printers in use out of 5.
+
+**A note on fairness:** a user request that fits in `Available` is served at once, even if older user requests are waiting for more printers. The rules allow it, so the simulator keeps it, but it is reported as a starvation risk.
 
 ## 🧪 Demo Scenario
 
