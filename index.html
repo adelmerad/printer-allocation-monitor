@@ -4,6 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Printer Allocation Monitor</title>
+<meta name="description" content="Interactive simulator of a synchronization monitor that allocates shared printers: system priority, waiting queues and starvation detection, step by step.">
+<meta property="og:title" content="Printer Allocation Monitor">
+<meta property="og:description" content="Watch processes request, wait for and release shared printers, step by step.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://adelmerad.github.io/printer-allocation-monitor/">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27><text y=%27.9em%27 font-size=%2790%27>🖨️</text></svg>">
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -159,16 +165,16 @@
 
 <div class="controls">
   <div class="ctrl-group">
-    <label>Type</label>
+    <label for="req-type">Type</label>
     <select id="req-type"><option value="sys">System</option><option value="usr">User</option></select>
   </div>
   <div class="ctrl-group">
-    <label>Request K =</label>
+    <label for="req-k">Request K =</label>
     <input type="number" id="req-k" value="2" min="1" max="5" onkeydown="if(event.key==='Enter')doRequest();">
   </div>
   <button id="btn-request" onclick="doRequest()">Request</button>
   <div class="ctrl-group">
-    <label>Release m =</label>
+    <label for="rel-m">Release m =</label>
     <input type="number" id="rel-m" value="2" min="1" max="5" onkeydown="if(event.key==='Enter')doRelease();">
   </div>
   <button id="btn-release" onclick="doRelease()">Release</button>
@@ -177,12 +183,12 @@
 
 <div class="controls">
   <div class="ctrl-group">
-    <label>N printers</label>
+    <label for="cfg-n">N printers</label>
     <input type="number" id="cfg-n" value="5" min="1" max="20">
   </div>
   <button onclick="applyN()">Apply N</button>
   <div class="ctrl-group">
-    <label>Speed</label>
+    <label for="speed">Speed</label>
     <select id="speed">
       <option value="0">Instant</option>
       <option value="250">Fast</option>
@@ -216,7 +222,7 @@
 &nbsp; <span class="kw">while</span>(User.empty==<span class="kw">false</span> <span class="kw">and</span> Available &gt;= Head(UsrQueue)) <span class="kw">do</span><br>
 &nbsp;&nbsp;&nbsp; <span class="step-badge sb3" id="badge3">Step 3</span>Available -= Head(UsrQueue); Dequeue(UsrQueue); <span class="fn">user.signal</span>;<br>
 &nbsp; <span class="kw">end while</span>
-<div class="note">Safety guard: Release(m) is refused if m exceeds the number of printers actually in use, which guarantees the invariant 0 &le; Available &le; N.</div>
+<div class="note">Safety guard: Release(m) is refused if m exceeds the printers held by running processes (N - Available - Reserved). Printers reserved for a blocked process cannot be released, so none is handed out twice and 0 &le; Available &le; N always holds.</div>
 </div>
 
 <script>
@@ -227,6 +233,7 @@ let stats = { total: 0, immediate: 0, unblocked: 0, peak: 0 };
 let usrStarveStreak = 0;
 let usrBypassed = 0;   // newer user requests served while older ones were waiting
 let busy = false;
+let scenarioOn = false;
 let autoOn = false, autoTimer = null;
 let runToken = 0;
 let particles = [], pulses = [], canvasRAF = null;
@@ -401,9 +408,13 @@ function drawCanvas() {
   }
 }
 
+// Reset stays available: it stops the operation or the scenario in progress.
 function setControlsDisabled(disabled) {
-  ['btn-request', 'btn-release', 'btn-reset', 'btn-scenario'].forEach(id => {
-    document.getElementById(id).disabled = disabled;
+  ['btn-request', 'btn-release', 'btn-scenario'].forEach(id => {
+    document.getElementById(id).disabled = disabled || scenarioOn;
+  });
+  ['btn-auto', 'req-type', 'req-k', 'rel-m'].forEach(id => {
+    document.getElementById(id).disabled = scenarioOn;
   });
 }
 
@@ -460,14 +471,15 @@ function render() {
   drawCanvas();
 }
 
-function log(msg, cls) {
+// flash: highlight the matching step of Release in the pseudocode
+function log(msg, cls, flash = true) {
   const box = document.getElementById('log');
   const d = document.createElement('div');
   d.className = 'log-line ' + (cls || '');
   d.textContent = msg;
   box.appendChild(d);
   box.scrollTop = box.scrollHeight;
-  if (cls && cls.indexOf('step') === 0) flashBadge(cls.slice(-1));
+  if (flash && cls && cls.indexOf('step') === 0) flashBadge(cls.slice(-1));
 }
 
 function flashBadge(n) {
@@ -495,12 +507,12 @@ function doRequest() {
     if (type === 'sys') {
       const need = k - available;
       sysQueue.push({ name, k: need, held: available });
-      log('  Available(' + available + ') < K(' + k + ') -> SysQueue <- remaining need=' + need + ', Available -> 0', 'step1');
+      log('  Available(' + available + ') < K(' + k + ') -> SysQueue <- remaining need=' + need + ', Available -> 0', 'step1', false);
       available = 0;
       spawnParticle(arrivalPos(), sysQueuePos(sysQueue.length - 1), cssVar('--purple'));
     } else {
       usrQueue.push({ name, k });
-      log('  Available(' + available + ') < K(' + k + ') -> UsrQueue <- ' + k + ' -- blocked', 'step1');
+      log('  Available(' + available + ') < K(' + k + ') -> UsrQueue <- ' + k + ' -- blocked', 'step1', false);
       spawnParticle(arrivalPos(), usrQueuePos(usrQueue.length - 1), cssVar('--green'));
     }
   } else {
@@ -511,7 +523,7 @@ function doRequest() {
     }
     available -= k;
     stats.immediate++;
-    log('  Enough available -> Available = ' + available, 'step0');
+    log('  Enough available -> Available = ' + available, 'step0', false);
     spawnParticle(arrivalPos(), poolCentroid(), cssVar('--blue'));
   }
   render();
@@ -609,17 +621,24 @@ function applyN() {
 }
 
 async function runScenario() {
-  if (busy || autoOn) { log('Finish the current operation or auto simulation before starting the scenario.', 'err'); return; }
-  document.getElementById('btn-scenario').disabled = true;
+  if (busy || autoOn || scenarioOn) { log('Finish the current operation or auto simulation before starting the scenario.', 'err'); return; }
   resetAll();
+  const myToken = runToken;   // changes on Reset or Apply N, which stop the scenario
+  scenarioOn = true;
+  setControlsDisabled(false);
   log('▶ Demo scenario started (see README)', 'req');
   await sleep(400);
-  setType('sys'); setK(Math.min(3, N)); doRequest(); await sleep(700);
-  setType('sys'); setK(Math.min(3, N)); doRequest(); await sleep(700);
-  setType('usr'); setK(Math.min(2, N)); doRequest(); await sleep(700);
+  for (const [type, k] of [['sys', 3], ['sys', 3], ['usr', 2]]) {
+    if (runToken !== myToken) return;
+    setType(type); setK(Math.min(k, N)); doRequest();
+    await sleep(700);
+  }
+  if (runToken !== myToken) return;
   setM(Math.min(2, N)); await doRelease();
+  if (runToken !== myToken) return;
+  scenarioOn = false;
+  setControlsDisabled(false);
   log('■ Scenario finished.', 'req');
-  document.getElementById('btn-scenario').disabled = false;
 }
 
 async function autoTick() {
@@ -687,6 +706,7 @@ function setTheme(theme) {
 function resetAll() {
   runToken++;
   busy = false;
+  scenarioOn = false;
   setControlsDisabled(false);
   if (autoOn) stopAuto();
   available = N; sysQueue = []; usrQueue = [];
